@@ -18,8 +18,9 @@ use serde_json::json;
 #[derive(Parser)]
 #[command(name = "hf", version, about = "habitfocus: blocks apps and sites until your habits are done")]
 struct Cli {
+    /// Without a subcommand, the interactive dashboard opens
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -203,7 +204,7 @@ fn main() {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    match cli.command {
+    match cli.command.unwrap_or(Command::Tui) {
         Command::Status { json, waybar } => {
             let snapshot = call(Request::Status)?.snapshot.context("missing snapshot")?;
             if json {

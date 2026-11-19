@@ -18,7 +18,8 @@ Shell-agnostic core with thin shell integrations: a [Noctalia plugin](https://gi
 | `habit-core` | Pure engine: config, sessions, credits, unlocks (unit-tested)            |
 | `habit-ipc`  | JSON-lines protocol over `$XDG_RUNTIME_DIR/habitfocus.sock`             |
 | `habitd`     | Daemon: niri or Hyprland window events, idle detection (ext-idle-notify), enforcement |
-| `hf`         | CLI and TUI (`hf tui`): `status`, `start`, `done`, `unlock`, `events`, `apps`, …; native messaging host |
+| `hf`         | CLI and TUI (`hf` or `hf tui`): `status`, `start`, `done`, `unlock`, `events`, `apps`, …; native messaging host |
+| `habit-tasks`| Tasks of focus sessions, read from a Markdown (Obsidian) vault           |
 | `extension/` | Browser extension (Firefox/Zen and Chrome/Brave/Helium): blocked page, tab URLs for habits |
 
 ## Install
