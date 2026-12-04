@@ -285,6 +285,10 @@ the chart shows only that one's hours. `[` and `]` step to an earlier or later d
 "Yesterday" or the date, and stepping stops where the recording begins), `d` switches between one day and the whole
 period.
 
+Above it, on tall enough terminals, the **week chart** shows the screen time of each of the last 7 days, stacked by
+category (or how often the chosen app was opened). `{` and `}` step to an earlier or later week (the title says "This
+week", "Last week" or the dates); stepping stops after a week with nothing recorded.
+
 Time while a habit's session runs counts as that habit (marked `✓` in the legend), not as the app it happened in:
 twenty minutes of reading in zathura read as "Reading", the rest of zathura stays "zathura". Everything else counts
 as its category, or as the app or site when it has none. The per-app view is the app's own screen time, so a habit's

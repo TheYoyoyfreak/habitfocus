@@ -221,7 +221,7 @@ fn hints(app: &App) -> Vec<(&'static str, &'static str)> {
             } else {
                 vec![("j/k", "choose"), ("f", "filter"), ("g", "by category"), ("c", "category"), ("r", "rename")]
             };
-            keys.extend([("[/]", "day"), ("d", if app.chart_period { "day" } else { "7 days" })]);
+            keys.extend([("{/}", "week"), ("[/]", "day"), ("d", if app.chart_period { "day" } else { "7 days" })]);
             if app.snapshot.as_ref().is_some_and(|s| super::app::device_views(s).len() > 1) {
                 keys.push(("v", "device"));
             }
@@ -772,6 +772,24 @@ mod tests {
             find(&lines[row..=row], "1:30").is_some_and(|(_, col)| (col..col + 4).all(|c| lines[row + 1].get(c) == Some(&'█')))
         });
         assert!(on_bar, "today's total sits on its bar:\n{screen}");
+
+        // Stepping through the weeks reloads the week chart for that week.
+        assert_eq!(app.handle_key(key(KeyCode::Char('{'))), Action::Refresh);
+        assert_eq!(app.chart_week, 1);
+        app.week_apps = e.app_insights(14, &visits, 150_000);
+        let screen = render(&app, 120, 44);
+        assert_shows(&screen, &["Last week · by category", "Screen time 0:00", "{/} week"]);
+        assert!(!screen.contains("today"), "today isn't in last week:\n{screen}");
+        assert_eq!(app.handle_key(key(KeyCode::Char('{'))), Action::None);
+        assert!(app.flash().is_some_and(|f| f.error), "it says when there is nothing older");
+        app.chart_week = 2;
+        app.week_apps = e.app_insights(21, &visits, 150_000);
+        assert_shows(&render(&app, 120, 44), &["11 Dec – 17 Dec · by category"]);
+        assert_eq!(app.handle_key(key(KeyCode::Char('}'))), Action::Refresh);
+        assert_eq!(app.handle_key(key(KeyCode::Char('}'))), Action::Refresh);
+        assert_eq!(app.chart_week, 0);
+        assert_eq!(app.handle_key(key(KeyCode::Char('}'))), Action::None);
+        app.week_apps.clear();
 
         // Choosing a row turns the week into its opens.
         app.handle_key(key(KeyCode::Down));
