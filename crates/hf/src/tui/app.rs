@@ -168,6 +168,11 @@ pub struct App {
     pub chart_day: u32,
     /// The hourly chart shows the whole period instead of one day.
     pub chart_period: bool,
+    /// Weeks back the week chart shows (0 = the last 7 days).
+    pub chart_week: u32,
+    /// Screen time from `chart_week` weeks back until now, for the week
+    /// chart; empty while it shows the last 7 days.
+    pub week_apps: Vec<AppUsageView>,
     pub pane: Pane,
     pub habit_index: usize,
     pub group_index: usize,
@@ -218,6 +223,8 @@ impl App {
             breakdown_period: Breakdown::default(),
             chart_day: 0,
             chart_period: false,
+            chart_week: 0,
+            week_apps: Vec::new(),
             pane: Pane::Today,
             habit_index: 0,
             group_index: 0,
@@ -465,6 +472,30 @@ impl App {
             &self.insights_filter,
             self.by_category,
         )
+    }
+
+    /// `insight_rows()` for the week chart: their days are the 7 days
+    /// `chart_week` weeks back.
+    pub fn week_rows(&self) -> Vec<crate::stats_view::UsageRow> {
+        if self.chart_week == 0 {
+            return self.insight_rows();
+        }
+        let Some(snapshot) = &self.snapshot else { return Vec::new() };
+        let mut rows = crate::stats_view::usage_rows(
+            &self.week_apps,
+            &snapshot.app_names,
+            &snapshot.app_categories,
+            &self.insights_filter,
+            self.by_category,
+        );
+        for row in &mut rows {
+            // The oldest 7 days are that week; the rest leads up to today.
+            row.days_ms.truncate(7);
+            row.days_sessions.truncate(7);
+            // Only known over the whole span, not for the week.
+            row.avg_session_ms = 0;
+        }
+        rows
     }
 
     /// Category names in use, for the category prompt.
@@ -847,6 +878,20 @@ impl App {
             (KeyCode::Char(']'), _) if self.chart_day > 0 || self.chart_period => {
                 self.chart_period = false;
                 self.chart_day = self.chart_day.saturating_sub(1);
+                return Action::Refresh;
+            }
+            // Step through the weeks of the week chart.
+            (KeyCode::Char('{'), _) => {
+                let apps = if self.chart_week == 0 { &self.apps } else { &self.week_apps };
+                if apps.iter().all(|a| a.days_ms.iter().take(7).all(|&ms| ms == 0)) {
+                    self.set_flash("Nothing recorded before that week", true);
+                    return Action::None;
+                }
+                self.chart_week += 1;
+                return Action::Refresh;
+            }
+            (KeyCode::Char('}'), _) if self.chart_week > 0 => {
+                self.chart_week -= 1;
                 return Action::Refresh;
             }
             (KeyCode::Char('r'), Some(app)) => {

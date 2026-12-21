@@ -86,6 +86,15 @@ fn refresh(app: &mut App) {
             app.local_apps = response.app_stats.unwrap_or_default();
         }
     }
+    app.week_apps = if app.chart_week == 0 {
+        Vec::new()
+    } else {
+        let days = APP_DAYS * (app.chart_week + 1);
+        habit_ipc::request(&Request::AppStats { days, device: device.clone() })
+            .ok()
+            .and_then(|response| response.app_stats)
+            .unwrap_or_default()
+    };
     if let Ok(response) = habit_ipc::request(&Request::HourStats { day_offset: app.chart_day, device }) {
         if let Some(breakdown) = response.breakdown {
             app.breakdown_day = breakdown;

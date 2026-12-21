@@ -513,7 +513,8 @@ pub fn insights(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
 
     // One color per category or habit across all charts: the week's
     // categories first, then whatever the hours add.
-    let stacks = stats_view::week_stacks(&rows);
+    let week_rows = app.week_rows();
+    let stacks = stats_view::week_stacks(&week_rows);
     let mut palette = Palette::default();
     palette.add(group_totals(stacks.iter().flatten().map(|(label, ms)| (label.as_str(), *ms, false))));
     for breakdown in [&app.breakdown_period, &app.breakdown_day] {
@@ -527,10 +528,17 @@ pub fn insights(frame: &mut Frame, area: Rect, app: &App, snapshot: &Snapshot) {
         } else {
             (week_area, None)
         };
-        let labels = day_labels(app, stacks.len().max(chosen.map_or(0, |r| r.days_sessions.len())));
-        match chosen {
-            Some(row) => opens_chart(frame, week_chart_area, row, &labels),
-            None => week_bars(frame, week_chart_area, &stacks, &labels, &palette),
+        // The chosen row as the week chart's week has it.
+        let chosen_week = chosen.map(|row| {
+            week_rows.iter().find(|r| r.key == row.key && r.label == row.label).cloned().unwrap_or_else(|| {
+                stats_view::UsageRow { key: row.key.clone(), label: row.label.clone(), ..Default::default() }
+            })
+        });
+        let labels = day_labels(app, stacks.len().max(chosen_week.as_ref().map_or(0, |r| r.days_sessions.len())));
+        let week = week_label(app);
+        match &chosen_week {
+            Some(row) => opens_chart(frame, week_chart_area, row, &labels, app.chart_week, &week),
+            None => week_bars(frame, week_chart_area, &stacks, &labels, &palette, &week),
         }
         if let Some(dial_area) = dial_area {
             sundial(frame, dial_area, app, snapshot, chosen, &palette);
@@ -672,22 +680,49 @@ fn chosen_slices<'a>(
     }
 }
 
-/// Labels for the last `count` days, oldest first: weekdays, then "today".
+/// Labels for the `count` days the week chart shows, oldest first:
+/// weekdays, and "today" for today.
 fn day_labels(app: &App, count: usize) -> Vec<String> {
     const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    let days = &app.stats[app.stats.len().saturating_sub(count)..];
-    let mut labels: Vec<String> = days.iter().map(|d| WEEKDAYS[stats_view::weekday(d.day)].to_string()).collect();
-    if let Some(last) = labels.last_mut() {
-        *last = "today".into();
+    // Missing stats (still loading): leave the days unnamed.
+    let Some(today) = app.stats.last().map(|d| d.day) else { return vec![String::new(); count] };
+    let last = today - 7 * i64::from(app.chart_week);
+    (0..count)
+        .map(|i| match last - (count - 1 - i) as i64 {
+            day if day == today => "today".into(),
+            day => WEEKDAYS[stats_view::weekday(day)].into(),
+        })
+        .collect()
+}
+
+/// "This week", "Last week" or "5 Oct – 11 Oct" for the week chart's days.
+fn week_label(app: &App) -> String {
+    match app.chart_week {
+        0 => "This week".into(),
+        1 => "Last week".into(),
+        weeks => {
+            let Some(today) = app.stats.last().map(|d| d.day) else { return format!("{weeks} weeks ago") };
+            let last = today - 7 * i64::from(weeks);
+            let date = |day| {
+                let civil = habit_core::stats::civil_date(day);
+                chrono::NaiveDate::parse_from_str(&civil, "%Y-%m-%d")
+                    .map(|date| date.format("%-d %b").to_string())
+                    .unwrap_or(civil)
+            };
+            format!("{} – {}", date(last - 6), date(last))
+        }
     }
-    // Missing stats (still loading): leave those days unnamed.
-    let mut out = vec![String::new(); count.saturating_sub(labels.len())];
-    out.extend(labels);
-    out
 }
 
 /// Screen time per day of the week, stacked by category.
-fn week_bars(frame: &mut Frame, area: Rect, stacks: &[Vec<(String, u64)>], labels: &[String], palette: &Palette) {
+fn week_bars(
+    frame: &mut Frame,
+    area: Rect,
+    stacks: &[Vec<(String, u64)>],
+    labels: &[String],
+    palette: &Palette,
+    week: &str,
+) {
     let days: Vec<u64> = stacks.iter().map(|parts| parts.iter().map(|(_, ms)| ms).sum()).collect();
     let total: u64 = days.iter().sum();
     let mut header = vec![" Screen time ".fg(Color::DarkGray), format_duration(total).bold().fg(Color::Cyan)];
@@ -704,17 +739,30 @@ fn week_bars(frame: &mut Frame, area: Rect, stacks: &[Vec<(String, u64)>], label
         .collect();
     let totals = group_totals(stacks.iter().flatten().map(|(label, ms)| (label.as_str(), *ms, false)));
     let footer = legend(&totals, palette, 4);
-    draw_bars(frame, area, "This week · by category", Line::from(header), columns, &Columns::Days(labels), footer);
+    let title = format!("{week} · by category");
+    draw_bars(frame, area, &title, Line::from(header), columns, &Columns::Days(labels), footer);
 }
 
 /// How often the chosen app or category was opened each day.
-fn opens_chart(frame: &mut Frame, area: Rect, row: &stats_view::UsageRow, labels: &[String]) {
+fn opens_chart(
+    frame: &mut Frame,
+    area: Rect,
+    row: &stats_view::UsageRow,
+    labels: &[String],
+    weeks_back: u32,
+    week: &str,
+) {
     use ratatui::symbols::Marker;
     use ratatui::widgets::{Axis, Chart, Dataset, GraphType};
-    let block = pane_block(&format!("{} · opens per day", row.label));
+    let title = match weeks_back {
+        0 => format!("{} · opens per day", row.label),
+        _ => format!("{} · opens per day · {week}", row.label),
+    };
+    let block = pane_block(&title);
     let opens = &row.days_sessions;
     if opens.iter().all(|&n| n == 0) {
-        let text = dim(" No opens recorded this week (they come from habitd's archive).");
+        let when = if weeks_back == 0 { "this week" } else { "that week" };
+        let text = dim(format!(" No opens recorded {when} (they come from habitd's archive)."));
         frame.render_widget(Paragraph::new(text).block(block), area);
         return;
     }
