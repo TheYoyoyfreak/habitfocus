@@ -9,10 +9,48 @@ use crate::snapshot::{
     BooksView, CategoryTime, SessionView, SettingsView, Snapshot, SyncView, Timeline, TimelineAfk, TimelineVisit, UpdateView,
     WallClock,
 };
-use crate::archive::{self, Afk, AfkReason, Record, Visit};
+use crate::archive::{self, Afk, AfkReason, Count, Record, Visit};
 use crate::stats;
 use crate::state::{Event, EventKind, HistoryEntry, Outcome, SavedProgress, Session, State, Unlock};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Whom a session or count from another device is for. A habit id only means
+/// something on its own desktop (another desktop's "reading" may be something
+/// else), so records carry the habit's name: a desktop sends its own with the
+/// name they have there, and the phone, which tracks the habits of one desktop
+/// at a time, also says which desktop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Addressed {
+    /// For nobody in particular (records of older versions, without a
+    /// name): counts by the habit's id, as it always did.
+    #[default]
+    Anyone,
+    /// For this desktop.
+    Here,
+    /// Under that name on the desktop it is from or for: counts here only
+    /// for a habit of the same name.
+    Elsewhere(Option<String>),
+}
+
+impl Addressed {
+    /// From a record's `desktop` and `name`, on the desktop `own`.
+    pub fn of(desktop: Option<&str>, name: Option<&str>, own: &str) -> Addressed {
+        match (desktop, name) {
+            (Some(d), _) if d == own => Addressed::Here,
+            (None, None) => Addressed::Anyone,
+            _ => Addressed::Elsewhere(name.map(str::to_string)),
+        }
+    }
+
+    /// Whether it counts towards this desktop's habit called `name`.
+    pub fn takes(&self, name: &str) -> bool {
+        match self {
+            Addressed::Anyone | Addressed::Here => true,
+            Addressed::Elsewhere(Some(theirs)) => theirs.trim().to_lowercase() == name.trim().to_lowercase(),
+            Addressed::Elsewhere(None) => false,
+        }
+    }
+}
 
 const DAY_MS: i64 = 24 * 3_600_000;
 /// A timer client that hasn't reported for this long counts as unfocused
@@ -562,9 +600,16 @@ impl Engine {
     /// the day's time reaches the target, keeping the streak, but earns
     /// nothing (credit of a past day would have expired). Sessions of habits
     /// this device doesn't time change nothing.
-    pub fn remote_session(&mut self, entry: &HistoryEntry, device: &str, now: u64) -> Vec<Effect> {
+    ///
+    /// `to` is whom the session is for: one the phone tracked for another
+    /// desktop counts here only when this desktop's habit of that id has the
+    /// same name (see [`Addressed`]).
+    pub fn remote_session(&mut self, entry: &HistoryEntry, device: &str, to: &Addressed, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
         let Some(habit) = self.config.habits.get(&entry.habit).cloned() else { return fx };
+        if !to.takes(self.config.habit_name(&entry.habit)) {
+            return fx;
+        }
         let today = self.day_of(now);
         let day = self.day_of(entry.finished_at);
         if !habit.kind.is_timed() || entry.focused_ms == 0 || day > today {
@@ -2271,7 +2316,8 @@ impl Engine {
     /// Logs progress on a manual or counter habit and banks one reward per
     /// full `goal` (at most `daily_limit` a day). `set` replaces today's count;
     /// otherwise `amount` is added (negative amounts correct mistakes but never
-    /// take back banked rewards).
+    /// take back banked rewards). The change goes in the archive as a
+    /// [`Count`], so other devices count it too.
     pub fn log_done(&mut self, habit_id: &str, amount: i64, set: bool, now: u64) -> Result<(Vec<Effect>, String), String> {
         let Some(habit) = self.config.habits.get(habit_id).cloned() else {
             return Err(format!(
@@ -2292,15 +2338,13 @@ impl Engine {
         if habit.kind == HabitKind::Manual && amount > 0 && !set && self.completed_today(habit_id, now) {
             return Ok((Vec::new(), format!("{name} is already done today")));
         }
-        let (count, new_rounds, rounds) = {
-            let stats = self.state.days.entry(day).or_default().entry(habit_id.to_string()).or_default();
-            stats.count = if set { amount.max(0) as u64 } else { stats.count.saturating_add_signed(amount) };
-            let due = u32::try_from(stats.count / goal).unwrap_or(u32::MAX).min(limit);
-            let new_rounds = due.saturating_sub(stats.completions);
-            stats.completions += new_rounds;
-            (stats.count, new_rounds, stats.completions)
-        };
-        self.dirty = true;
+        let before = self.state.days.get(&day).and_then(|d| d.get(habit_id)).map_or(0, |s| s.count);
+        let change = if set { amount.max(0) - before as i64 } else { amount };
+        let (count, new_rounds, rounds) = self.add_count(habit_id, &habit, day, change);
+        let change = count as i64 - before as i64;
+        if change != 0 {
+            self.queue(Record::Count(Count { habit: habit_id.to_string(), at: now, amount: change }));
+        }
         let unit = habit.unit_label().to_string();
         let logged = if habit.kind == HabitKind::Manual && goal == 1 {
             format!("{name} {}", if count > 0 { "logged" } else { "unlogged" })
@@ -2331,6 +2375,71 @@ impl Engine {
             }
         });
         Ok((fx, message))
+    }
+
+    /// Adds `change` to the count of `habit_id` on `day` (never below 0) and
+    /// marks the rounds it completes; returns the count, the rounds it just
+    /// completed and all of the day's.
+    fn add_count(&mut self, habit_id: &str, habit: &Habit, day: i64, change: i64) -> (u64, u32, u32) {
+        let goal = habit.goal().max(1);
+        let limit = habit.rounds_per_day().unwrap_or(u32::MAX);
+        let stats = self.state.days.entry(day).or_default().entry(habit_id.to_string()).or_default();
+        stats.count = stats.count.saturating_add_signed(change);
+        let due = u32::try_from(stats.count / goal).unwrap_or(u32::MAX).min(limit);
+        let new_rounds = due.saturating_sub(stats.completions);
+        stats.completions += new_rounds;
+        let result = (stats.count, new_rounds, stats.completions);
+        self.dirty = true;
+        result
+    }
+
+    /// Progress another device of the sync account logged on a manual or
+    /// counter habit (the phone, or another desktop's `hf done`): added to
+    /// the day's count like `hf done` here, with the rewards of the rounds it
+    /// completes today. One of an earlier day only goes into that day's stats
+    /// (completing it there keeps the streak, but earns nothing). `to` as for
+    /// [`Engine::remote_session`]. Counts of habits that aren't counted here
+    /// change nothing.
+    pub fn remote_count(&mut self, count: &Count, device: &str, to: &Addressed, now: u64) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        let Some(habit) = self.config.habits.get(&count.habit).cloned() else { return fx };
+        let name = self.config.habit_name(&count.habit).to_string();
+        if !matches!(habit.kind, HabitKind::Manual | HabitKind::Counter) || count.amount == 0 || !to.takes(&name) {
+            return fx;
+        }
+        let today = self.day_of(now);
+        let day = self.day_of(count.at);
+        if day > today {
+            return fx;
+        }
+        let done = self.state.days.get(&day).and_then(|d| d.get(&count.habit)).is_some_and(|s| s.completions > 0);
+        if habit.kind == HabitKind::Manual && count.amount > 0 && done {
+            return fx;
+        }
+        let (total, new_rounds, _) = self.add_count(&count.habit, &habit, day, count.amount);
+        let unit = habit.unit_label().to_string();
+        let change = if count.amount > 0 { format!("+{}", count.amount) } else { count.amount.to_string() };
+        if day < today {
+            let date = stats::civil_date(day);
+            let (kind, text) = if new_rounds > 0 {
+                (EventKind::HabitCompleted, format!("{name}: {change} {unit} on {device} on {date}; done that day (no unlock for a past day)"))
+            } else {
+                (EventKind::CountLogged, format!("{name}: {change} {unit} on {device} on {date}"))
+            };
+            self.log_event(now, kind, Some(&count.habit), total, text);
+            return fx;
+        }
+        self.log_event(now, EventKind::CountLogged, Some(&count.habit), total, format!("{name}: {change} {unit} on {device}, {total} today"));
+        for _ in 0..new_rounds {
+            let mut text = format!("{name} done on {device}. {}.", self.grant_reward(&habit, now));
+            let streak = stats::habit_streak(&self.state.days, today, &count.habit).current;
+            if streak >= 2 {
+                text += &format!(" {streak}-day streak.");
+            }
+            self.play_sound(&mut fx);
+            self.log_and_notify(&mut fx, now, EventKind::HabitCompleted, Some(&count.habit), habit.reward.duration, text);
+        }
+        fx
     }
 
     fn completed_today(&self, habit: &str, now: u64) -> bool {
@@ -4009,6 +4118,92 @@ mod tests {
         assert_eq!(msg, "Walk is already done today");
     }
 
+    fn counts(e: &mut Engine) -> Vec<(String, i64)> {
+        e.take_archive()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Count(c) => Some((c.habit, c.amount)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn logged_counts_go_to_the_archive_as_changes() {
+        let mut e = logged_engine();
+        let t = 10 * HOUR;
+        e.log_done("anki", 15, false, t).unwrap();
+        e.log_done("anki", 3, true, t).unwrap();
+        e.log_done("anki", -10, false, t).unwrap();
+        e.log_done("walk", 1, false, t).unwrap();
+        e.log_done("walk", 1, false, t).unwrap();
+        // Taking back more than there is only takes what there was; a second "done" changes nothing.
+        assert_eq!(counts(&mut e), [("anki".into(), 15), ("anki".into(), -12), ("anki".into(), -3), ("walk".into(), 1)]);
+    }
+
+    #[test]
+    fn remote_counts_add_up_to_rounds_with_their_rewards() {
+        let mut e = logged_engine();
+        let t = 10 * HOUR;
+        e.log_done("anki", 15, false, t).unwrap();
+        let count = |habit: &str, amount| Count { habit: habit.into(), at: t, amount };
+        let fx = e.remote_count(&count("anki", 10), "iPhone", &Addressed::Anyone, t);
+        assert!(matches!(fx.as_slice(), [Effect::PlaySound(_), Effect::Notify { .. }]), "{fx:?}");
+        assert_eq!(e.state().credits["social"], 30 * MIN);
+        assert!(e.events(1)[0].text.contains("Anki done on iPhone"), "{:?}", e.events(1));
+        let view = e.snapshot(t).habits.into_iter().find(|h| h.id == "anki").unwrap();
+        assert_eq!((view.count_today, view.rounds_today), (25, 1));
+        // Not archived again: they're the other device's.
+        assert_eq!(counts(&mut e), [("anki".into(), 15)]);
+
+        // A manual habit is done once; a count of a timed or unknown habit changes nothing.
+        assert!(!e.remote_count(&count("walk", 1), "iPhone", &Addressed::Here, t).is_empty());
+        assert!(e.remote_count(&count("walk", 1), "iPhone", &Addressed::Here, t).is_empty());
+        assert!(e.completed_today("walk", t));
+        assert!(e.remote_count(&count("nope", 1), "iPhone", &Addressed::Anyone, t).is_empty());
+    }
+
+    #[test]
+    fn remote_counts_of_past_days_keep_the_streak_without_a_reward() {
+        let mut e = logged_engine();
+        let yesterday = 10 * HOUR;
+        let now = yesterday + DAY_MS as u64;
+        e.handle(Input::Tick, now);
+        let fx = e.remote_count(&Count { habit: "anki".into(), at: yesterday, amount: 20 }, "iPhone", &Addressed::Anyone, now);
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(e.state().days[&e.day_of(yesterday)]["anki"].completions, 1);
+        assert!(!e.state().credits.contains_key("social"));
+        assert!(e.events(1)[0].text.contains("done that day"), "{:?}", e.events(1));
+    }
+
+    #[test]
+    fn records_for_another_desktop_count_only_under_the_same_name() {
+        let mut e = logged_engine();
+        let t = 10 * HOUR;
+        let count = Count { habit: "anki".into(), at: t, amount: 5 };
+        let elsewhere = |name: &str| Addressed::Elsewhere(Some(name.into()));
+        assert!(e.remote_count(&count, "iPhone", &elsewhere("Spanish words"), t).is_empty());
+        assert!(e.remote_count(&count, "iPhone", &Addressed::Elsewhere(None), t).is_empty());
+        e.remote_count(&count, "iPhone", &elsewhere(" anki "), t);
+        e.remote_count(&count, "iPhone", &Addressed::Here, t);
+        assert_eq!(e.snapshot(t).habits.into_iter().find(|h| h.id == "anki").unwrap().count_today, 10);
+
+        let mut e = engine();
+        let name = e.config.habit_name("reading").to_string();
+        e.remote_session(&remote("reading", 5 * MIN, 4 * MIN), "iPhone", &elsewhere("Reading the news"), 6 * MIN);
+        assert!(!e.state().progress.contains_key("reading"));
+        e.remote_session(&remote("reading", 5 * MIN, 4 * MIN), "iPhone", &elsewhere(&name), 6 * MIN);
+        assert_eq!(e.state().progress["reading"].ms, 4 * MIN);
+    }
+
+    #[test]
+    fn addressed_from_a_record() {
+        assert_eq!(Addressed::of(None, None, "pc"), Addressed::Anyone);
+        assert_eq!(Addressed::of(None, Some("Anki"), "pc"), Addressed::Elsewhere(Some("Anki".into())));
+        assert_eq!(Addressed::of(Some("pc"), Some("Anki"), "pc"), Addressed::Here);
+        assert_eq!(Addressed::of(Some("laptop"), Some("Anki"), "pc"), Addressed::Elsewhere(Some("Anki".into())));
+    }
+
     #[test]
     fn unlocking_waits_for_required_habits() {
         let mut e = logged_engine();
@@ -4398,12 +4593,12 @@ mod tests {
     #[test]
     fn remote_sessions_add_up_to_a_completion() {
         let mut e = engine();
-        let fx = e.remote_session(&remote("reading", 5 * MIN, 4 * MIN), "iPhone", 6 * MIN);
+        let fx = e.remote_session(&remote("reading", 5 * MIN, 4 * MIN), "iPhone", &Addressed::Anyone, 6 * MIN);
         assert!(fx.is_empty(), "{fx:?}");
         assert_eq!(e.state().progress["reading"].ms, 4 * MIN);
         assert!(!e.state().credits.contains_key("social"));
 
-        let fx = e.remote_session(&remote("reading", 20 * MIN, 7 * MIN), "iPhone", 21 * MIN);
+        let fx = e.remote_session(&remote("reading", 20 * MIN, 7 * MIN), "iPhone", &Addressed::Anyone, 21 * MIN);
         assert!(matches!(fx.as_slice(), [Effect::PlaySound(_), Effect::Notify { .. }]), "{fx:?}");
         assert_eq!(e.state().credits["social"], 30 * MIN);
         assert!(e.completed_today("reading", 21 * MIN));
@@ -4418,7 +4613,7 @@ mod tests {
         e.start("reading", 0).unwrap();
         e.handle(Input::FocusChanged(Some(1)), 0);
         e.handle(Input::Tick, 3 * MIN);
-        let fx = e.remote_session(&remote("reading", 3 * MIN, 3 * MIN), "iPhone", 3 * MIN);
+        let fx = e.remote_session(&remote("reading", 3 * MIN, 3 * MIN), "iPhone", &Addressed::Anyone, 3 * MIN);
         assert!(fx.is_empty(), "{fx:?}");
         assert_eq!(e.today_focused("reading", 3 * MIN), 6 * MIN);
         e.handle(Input::Tick, 7 * MIN);
@@ -4433,7 +4628,7 @@ mod tests {
     fn remote_sessions_bank_rounds_of_ask_habits_and_keep_the_rest() {
         let mut e = timer_engine();
         let now = 5 * HOUR;
-        e.remote_session(&remote("book", now, 45 * MIN), "iPhone", now);
+        e.remote_session(&remote("book", now, 45 * MIN), "iPhone", &Addressed::Anyone, now);
         assert_eq!(e.state().credits["social"], 2 * HOUR);
         assert_eq!(e.state().progress["book"], SavedProgress { ms: 5 * MIN, day: e.day_of(now) });
         // The next start resumes from there.
@@ -4445,7 +4640,7 @@ mod tests {
     fn remote_sessions_of_unknown_habits_change_nothing() {
         let mut e = timer_engine();
         let now = 30 * HOUR;
-        assert!(e.remote_session(&remote("unknown", now, 30 * MIN), "iPhone", now).is_empty());
+        assert!(e.remote_session(&remote("unknown", now, 30 * MIN), "iPhone", &Addressed::Anyone, now).is_empty());
         assert!(e.state().credits.is_empty());
         assert!(e.events(10).is_empty());
     }
@@ -4455,14 +4650,14 @@ mod tests {
         let mut e = timer_engine();
         // Day 0 (from 04:00) done here; day 1 only on the phone, synced on day 2.
         let day0 = 5 * HOUR;
-        e.remote_session(&remote("book", day0, 20 * MIN), "iPhone", day0);
+        e.remote_session(&remote("book", day0, 20 * MIN), "iPhone", &Addressed::Anyone, day0);
         let day1 = day0 + DAY_MS as u64;
         let now = day1 + DAY_MS as u64;
         e.handle(Input::Tick, now);
         let credits_before = e.state().credits.clone();
-        e.remote_session(&remote("book", day1, 12 * MIN), "iPhone", now);
+        e.remote_session(&remote("book", day1, 12 * MIN), "iPhone", &Addressed::Anyone, now);
         assert_eq!(e.state().days[&e.day_of(day1)]["book"].completions, 0, "12 of 20 minutes");
-        let fx = e.remote_session(&remote("book", day1 + MIN, 9 * MIN), "iPhone", now);
+        let fx = e.remote_session(&remote("book", day1 + MIN, 9 * MIN), "iPhone", &Addressed::Anyone, now);
         assert!(fx.is_empty(), "no notification, sound or unlock: {fx:?}");
         assert_eq!(e.state().days[&e.day_of(day1)]["book"].completions, 1);
         assert_eq!(e.state().credits, credits_before);
@@ -4471,6 +4666,6 @@ mod tests {
         // Day 2 not done yet, so the streak runs through yesterday.
         assert_eq!(stats::habit_streak(&e.state().days, e.day_of(now), "book").current, 2);
         // Later days than today (a clock off on the other device) count nowhere.
-        assert!(e.remote_session(&remote("book", now + DAY_MS as u64, 30 * MIN), "iPhone", now).is_empty());
+        assert!(e.remote_session(&remote("book", now + DAY_MS as u64, 30 * MIN), "iPhone", &Addressed::Anyone, now).is_empty());
     }
 }

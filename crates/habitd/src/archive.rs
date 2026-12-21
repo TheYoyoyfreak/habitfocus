@@ -8,7 +8,7 @@
 //! their `device` set; this device's own rows have `device` NULL. Every query
 //! for the engine and the views reads only this device's rows.
 
-use habit_core::archive::{Afk, AfkReason, Record, Visit};
+use habit_core::archive::{Afk, AfkReason, Count, Record, Visit};
 use habit_core::state::{Event, EventKind, HistoryEntry, Outcome, State};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
@@ -16,7 +16,7 @@ use serde::Serialize;
 use std::path::Path;
 
 /// Schema version, stored in `PRAGMA user_version`.
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 const SCHEMA: &str = "
     CREATE TABLE events (
@@ -101,6 +101,21 @@ const SYNC_SCHEMA: &str = "
 /// category rules on projects.
 const TMUX_SCHEMA: &str = "ALTER TABLE visits ADD COLUMN tmux_session TEXT;";
 
+/// Progress logged on manual and counter habits (schema 6), this device's
+/// (`hf done`) and other devices' (the phone), so each counts the others'.
+const COUNTS_SCHEMA: &str = "
+    CREATE TABLE counts (
+        id INTEGER PRIMARY KEY,
+        habit TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        amount INTEGER NOT NULL,
+        device TEXT,
+        uid TEXT
+    );
+    CREATE UNIQUE INDEX counts_uid ON counts (uid);
+    CREATE INDEX counts_at ON counts (at_ms);
+";
+
 /// This installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -117,10 +132,11 @@ pub enum Table {
     Sessions,
     Visits,
     Afk,
+    Counts,
 }
 
 impl Table {
-    pub const ALL: [Table; 4] = [Table::Events, Table::Sessions, Table::Visits, Table::Afk];
+    pub const ALL: [Table; 5] = [Table::Events, Table::Sessions, Table::Visits, Table::Afk, Table::Counts];
 
     /// The SQL table, also the record tag on the sync server.
     pub fn name(self) -> &'static str {
@@ -129,6 +145,7 @@ impl Table {
             Table::Sessions => "sessions",
             Table::Visits => "visits",
             Table::Afk => "afk",
+            Table::Counts => "counts",
         }
     }
 }
@@ -382,6 +399,16 @@ impl Archive {
                     rows.push(row(r.get(0)?, Record::Afk(afk)));
                 }
             }
+            Table::Counts => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, habit, at_ms, amount FROM counts WHERE device IS NULL AND id > ?1 ORDER BY id LIMIT ?2",
+                )?;
+                let mut query = stmt.query(params![after, limit])?;
+                while let Some(r) = query.next()? {
+                    let count = Count { habit: r.get(1)?, at: r.get::<_, i64>(2)? as u64, amount: r.get(3)? };
+                    rows.push(row(r.get(0)?, Record::Count(count)));
+                }
+            }
         }
         Ok(rows)
     }
@@ -516,6 +543,9 @@ fn migrate(conn: &mut Connection, state: &State) -> anyhow::Result<Device> {
     if version < 5 {
         tx.execute_batch(TMUX_SCHEMA)?;
     }
+    if version < 6 {
+        tx.execute_batch(COUNTS_SCHEMA)?;
+    }
     if version == 0 {
         // A new archive starts with the history still in state.json.
         let imported: Vec<Record> = state
@@ -604,6 +634,9 @@ fn insert_row(conn: &Connection, record: &Record, origin: Option<(&str, &str)>) 
                 "{verb} INTO afk (start_ms, end_ms, reason, device, uid) VALUES (?1, ?2, ?3, ?4, ?5)"
             ))?
             .execute(params![a.start as i64, a.end as i64, name(&a.reason), device, uid]),
+        Record::Count(c) => conn
+            .prepare_cached(&format!("{verb} INTO counts (habit, at_ms, amount, device, uid) VALUES (?1, ?2, ?3, ?4, ?5)"))?
+            .execute(params![c.habit, c.at as i64, c.amount, device, uid]),
     }
 }
 

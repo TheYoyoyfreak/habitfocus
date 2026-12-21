@@ -16,9 +16,11 @@
 use super::api::{Api, ApiError, WireData, WireHost, WireRecord};
 use super::crypto::{self, Key};
 use crate::archive::{Archive, Device, Table};
-use habit_core::archive::{Afk, Record, Visit};
+use habit_core::archive::{Afk, Count, Record, Visit};
+use habit_core::engine::Addressed;
 use habit_core::state::{Event, HistoryEntry};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Most rows in one record.
 pub(super) const BATCH_ROWS: usize = 500;
@@ -35,8 +37,11 @@ const VERSION: &str = "v1";
 pub struct Summary {
     pub sent: usize,
     pub received: usize,
-    /// Sessions of other devices new to this one, with the device's name.
-    pub sessions: Vec<(String, HistoryEntry)>,
+    /// Sessions of other devices new to this one, with the device's name and
+    /// whom they are for.
+    pub sessions: Vec<(String, HistoryEntry, Addressed)>,
+    /// Counts of other devices new to this one, the same way.
+    pub counts: Vec<(String, Count, Addressed)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -98,8 +103,30 @@ fn to_json(record: &Record) -> serde_json::Value {
         Record::Session(s) => serde_json::to_value(s),
         Record::Visit(v) => serde_json::to_value(v),
         Record::Afk(a) => serde_json::to_value(a),
+        Record::Count(c) => serde_json::to_value(c),
     }
     .expect("records serialize")
+}
+
+/// A row as it goes out: sessions and counts with their habit's name here.
+fn to_wire(record: &Record, names: &BTreeMap<String, String>) -> serde_json::Value {
+    let mut value = to_json(record);
+    let habit = match record {
+        Record::Session(s) => Some(&s.habit),
+        Record::Count(c) => Some(&c.habit),
+        _ => None,
+    };
+    if let (Some(name), Some(fields)) = (habit.and_then(|h| names.get(h)), value.as_object_mut()) {
+        fields.insert("name".into(), name.clone().into());
+    }
+    value
+}
+
+/// Whom a pulled row is for, by its `desktop` and `name` (the phone sets
+/// them; rows without say nothing), on this device `own`.
+fn addressed(value: &serde_json::Value, own: &str) -> Addressed {
+    let text = |key: &str| value.get(key).and_then(serde_json::Value::as_str);
+    Addressed::of(text("desktop"), text("name"), own)
 }
 
 /// A row of `table`, or `None` when it's from a newer habitfocus (an event
@@ -110,6 +137,7 @@ fn from_json(table: Table, value: serde_json::Value) -> Option<Record> {
         Table::Sessions => serde_json::from_value::<HistoryEntry>(value).ok().map(Record::Session),
         Table::Visits => serde_json::from_value::<Visit>(value).ok().map(Record::Visit),
         Table::Afk => serde_json::from_value::<Afk>(value).ok().map(Record::Afk),
+        Table::Counts => serde_json::from_value::<Count>(value).ok().map(Record::Count),
     }
 }
 
@@ -153,7 +181,16 @@ pub fn check_key(api: &dyn Api, key: &Key) -> Result<(), SyncError> {
     Ok(())
 }
 
+/// `sync_named` without names, as older versions sent.
+#[cfg(test)]
 pub fn sync(api: &dyn Api, archive: &mut Archive, key: &Key) -> Result<Summary, SyncError> {
+    sync_named(api, archive, key, &BTreeMap::new())
+}
+
+/// `sync`, sending this device's sessions and counts with the name of their
+/// habit here (`names`: id -> name): a habit id only means something on its
+/// own desktop, so another counts them only for a habit of the same name.
+pub fn sync_named(api: &dyn Api, archive: &mut Archive, key: &Key, names: &BTreeMap<String, String>) -> Result<Summary, SyncError> {
     let device = archive.device().clone();
     let status = api.status()?;
     let mut summary = Summary::default();
@@ -181,10 +218,10 @@ pub fn sync(api: &dyn Api, archive: &mut Archive, key: &Key) -> Result<Summary, 
         loop {
             let rows = archive.local_rows(table, cursor, BATCH_ROWS)?;
             let Some(first) = rows.first() else { break };
-            let mut batch = Batch { rows: vec![(first.rowid, to_json(&first.record))] };
+            let mut batch = Batch { rows: vec![(first.rowid, to_wire(&first.record, names))] };
             let mut bytes = batch.rows[0].1.to_string().len();
             for row in &rows[1..] {
-                let value = to_json(&row.record);
+                let value = to_wire(&row.record, names);
                 bytes += value.to_string().len();
                 if bytes > BATCH_BYTES {
                     break;
@@ -214,16 +251,21 @@ pub fn sync(api: &dyn Api, archive: &mut Archive, key: &Key) -> Result<Summary, 
                     break;
                 }
                 for record in &records {
-                    let rows: Vec<(String, Record)> = open(key, record)?
+                    let (rows, to): (Vec<(String, Record)>, Vec<Addressed>) = open(key, record)?
                         .rows
                         .into_iter()
-                        .filter_map(|(rowid, value)| Some((format!("{host}:{tag}:{rowid}"), from_json(table, value)?)))
-                        .collect();
+                        .filter_map(|(rowid, value)| {
+                            let to = addressed(&value, &device.id);
+                            Some(((format!("{host}:{tag}:{rowid}"), from_json(table, value)?), to))
+                        })
+                        .unzip();
                     let added = archive.insert_remote(host, &rows)?;
                     summary.received += added.len();
                     for i in added {
-                        if let Record::Session(session) = &rows[i].1 {
-                            summary.sessions.push((host.clone(), session.clone()));
+                        match &rows[i].1 {
+                            Record::Session(session) => summary.sessions.push((host.clone(), session.clone(), to[i].clone())),
+                            Record::Count(count) => summary.counts.push((host.clone(), count.clone(), to[i].clone())),
+                            _ => {}
                         }
                     }
                     start = record.idx + 1;
@@ -236,7 +278,10 @@ pub fn sync(api: &dyn Api, archive: &mut Archive, key: &Key) -> Result<Summary, 
     for remote in api.devices()? {
         if remote.id != device.id {
             archive.set_remote_device(&remote.id, &remote.name, Some(remote.last_seen_ms))?;
-            for (host, _) in summary.sessions.iter_mut().filter(|(host, _)| *host == remote.id) {
+            for (host, ..) in summary.sessions.iter_mut().filter(|(host, ..)| *host == remote.id) {
+                host.clone_from(&remote.name);
+            }
+            for (host, ..) in summary.counts.iter_mut().filter(|(host, ..)| *host == remote.id) {
                 host.clone_from(&remote.name);
             }
         }
@@ -441,8 +486,65 @@ pub mod tests {
         phone.write(&[Record::Session(session.clone()), visit("zen", 0)]).unwrap();
         server.devices.borrow_mut().push(RemoteDevice { id: phone.device().id.clone(), name: "iPhone".into(), last_seen_ms: 1 });
         sync(&server, &mut phone, &key).unwrap();
-        assert_eq!(sync(&server, &mut desktop, &key).unwrap().sessions, [("iPhone".to_string(), session)]);
+        assert_eq!(sync(&server, &mut desktop, &key).unwrap().sessions, [("iPhone".to_string(), session, Addressed::Anyone)]);
         assert!(sync(&server, &mut desktop, &key).unwrap().sessions.is_empty());
+    }
+
+    #[test]
+    fn counts_go_both_ways() {
+        let server = FakeServer::default();
+        let key = Key::generate();
+        let (mut pc, mut laptop) = (Archive::in_memory(&State::default()), Archive::in_memory(&State::default()));
+        let count = Count { habit: "anki".into(), at: 60_000, amount: 20 };
+        pc.write(&[Record::Count(count.clone())]).unwrap();
+        server.devices.borrow_mut().push(RemoteDevice { id: pc.device().id.clone(), name: "pc".into(), last_seen_ms: 1 });
+        sync(&server, &mut pc, &key).unwrap();
+        assert_eq!(sync(&server, &mut laptop, &key).unwrap().counts, [("pc".to_string(), count, Addressed::Anyone)]);
+        assert!(sync(&server, &mut laptop, &key).unwrap().counts.is_empty());
+    }
+
+    #[test]
+    fn own_sessions_and_counts_go_out_with_their_habits_name() {
+        let server = FakeServer::default();
+        let key = Key::generate();
+        let mut pc = Archive::in_memory(&State::default());
+        let session = HistoryEntry { habit: "workout".into(), started_at: 0, finished_at: 60_000, focused_ms: 60_000, outcome: Outcome::Stopped };
+        pc.write(&[Record::Session(session), Record::Count(Count { habit: "anki".into(), at: 1, amount: 3 })]).unwrap();
+        let names = BTreeMap::from([("workout".to_string(), "Workout".to_string())]);
+        sync_named(&server, &mut pc, &key, &names).unwrap();
+        let sent = |tag: &str| open(&key, &server.logs.borrow()[&(pc.device().id.clone(), tag.to_string())][&0]).unwrap().rows[0].1.clone();
+        assert_eq!(sent("sessions")["name"], "Workout");
+        assert!(sent("counts").get("name").is_none(), "a habit not in the config goes without");
+
+        let mut laptop = Archive::in_memory(&State::default());
+        let summary = sync(&server, &mut laptop, &key).unwrap();
+        assert_eq!(summary.sessions[0].2, Addressed::Elsewhere(Some("Workout".into())));
+        assert_eq!(summary.counts[0].2, Addressed::Anyone);
+    }
+
+    #[test]
+    fn the_phone_says_whom_its_rows_are_for() {
+        let server = FakeServer::default();
+        let key = Key::generate();
+        let mut desktop = Archive::in_memory(&State::default());
+        let own = desktop.device().id.clone();
+        let phone = Device { id: "phone-id".into(), name: "iPhone".into() };
+        let session = serde_json::json!({
+            "habit": "workout", "started_at": 0, "finished_at": 60_000, "focused_ms": 60_000, "outcome": "stopped",
+            "desktop": own, "name": "Workout",
+        });
+        let counts = vec![
+            (1, serde_json::json!({ "habit": "anki", "at": 60_000, "amount": 5, "desktop": "laptop-id", "name": "Anki" })),
+            (2, serde_json::json!({ "habit": "anki", "at": 60_000, "amount": 1 })),
+        ];
+        server.upload(&[seal(&key, &phone, "sessions", 0, &Batch { rows: vec![(1, session)] })]).unwrap();
+        server.upload(&[seal(&key, &phone, "counts", 0, &Batch { rows: counts })]).unwrap();
+        let summary = sync(&server, &mut desktop, &key).unwrap();
+        assert_eq!(summary.sessions.iter().map(|(_, s, to)| (s.habit.as_str(), to.clone())).collect::<Vec<_>>(), [("workout", Addressed::Here)]);
+        assert_eq!(
+            summary.counts.iter().map(|(_, c, to)| (c.amount, to.clone())).collect::<Vec<_>>(),
+            [(5, Addressed::Elsewhere(Some("Anki".into()))), (1, Addressed::Anyone)]
+        );
     }
 
     #[test]

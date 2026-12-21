@@ -36,9 +36,13 @@ pub enum Event {
     BooksChanged(habit_core::snapshot::BooksView),
     /// Sync brought changes to the book library.
     BooksSynced,
-    /// Sync brought sessions other devices finished (device name, session);
-    /// today's count towards this device's habits.
-    RemoteSessions(Vec<(String, habit_core::state::HistoryEntry)>),
+    /// Sync brought sessions other devices finished and counts they logged
+    /// (device name, record, whom it is for); today's count towards this
+    /// device's habits.
+    RemoteRecords {
+        sessions: Vec<(String, habit_core::state::HistoryEntry, habit_core::engine::Addressed)>,
+        counts: Vec<(String, habit_core::archive::Count, habit_core::engine::Addressed)>,
+    },
 }
 
 /// The compositor whose windows are tracked and closed or focused.
@@ -769,9 +773,13 @@ async fn main() -> anyhow::Result<()> {
                             let _ = books.send(books::Job::Changed);
                         }
                     }
-                    Event::RemoteSessions(sessions) => {
-                        for (device, session) in sessions {
-                            let effects = daemon.engine.remote_session(&session, &device, now);
+                    Event::RemoteRecords { sessions, counts } => {
+                        for (device, session, to) in sessions {
+                            let effects = daemon.engine.remote_session(&session, &device, &to, now);
+                            daemon.apply(effects, now);
+                        }
+                        for (device, count, to) in counts {
+                            let effects = daemon.engine.remote_count(&count, &device, &to, now);
                             daemon.apply(effects, now);
                         }
                         daemon.send_webhooks();
