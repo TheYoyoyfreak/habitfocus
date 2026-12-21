@@ -350,6 +350,15 @@ its reward) when today's time reaches the target. Read 20 minutes on the phone, 
 earns there. A session that arrives only on a later day (the desktop was off) still completes the habit on its own
 day, so the streak holds, but earns nothing.
 
+Counts of manual and counter habits travel the same way: `hf done anki 20` here, or a tap on the phone, adds to
+the day's count on every device that has the habit, with the reward of each goal it completes (once a day for a
+manual habit). Taking back a mistake (`hf done anki -5`) takes the count back there too, never a reward.
+
+A habit id only means something on its own desktop: the laptop's `workout` may be stretching, the PC's weights. So
+sessions and counts go out with the habit's name, and another device counts them only for a habit of the same name
+(case aside). The phone also says which desktop it tracked a habit for: that desktop always counts it. Records of
+older versions, without a name, still count by the id alone.
+
 On the iPhone, [habitfocus mobile](https://github.com/TheYoyoyfreak/habitfocus_mobile) joins the same account as
 one more device: a habit timer and the book library as a home-screen web app, using the habits the desktop
 publishes with each sync.

@@ -330,11 +330,18 @@ impl Syncer {
             .and_then(|http| Ok((http, account.key()?)))
             .map_err(SyncError::Archive)
             .and_then(|(http, key)| {
-                let mut summary = run::sync(&http as &dyn Api, &mut self.archive, &key)?;
+                // The file's habits (a committed baseline may differ; clients only show them).
+                let config = std::fs::read_to_string(habit_ipc::config_path()).ok().and_then(|t| Config::from_toml(&t).ok());
+                let names = config
+                    .as_ref()
+                    .map(|c| c.habits.keys().map(|id| (id.clone(), c.habit_name(id).to_string())).collect())
+                    .unwrap_or_default();
+                let mut summary = run::sync_named(&http as &dyn Api, &mut self.archive, &key, &names)?;
                 // Handed over at once: they're in history.db now and won't come again.
                 let sessions = std::mem::take(&mut summary.sessions);
-                if !sessions.is_empty() {
-                    let _ = self.events.blocking_send(crate::Event::RemoteSessions(sessions));
+                let counts = std::mem::take(&mut summary.counts);
+                if !sessions.is_empty() || !counts.is_empty() {
+                    let _ = self.events.blocking_send(crate::Event::RemoteRecords { sessions, counts });
                 }
                 if let Some(db) = &books {
                     let more = books::sync(&http as &dyn Api, db, &key, &device)?;
@@ -342,8 +349,6 @@ impl Syncer {
                     summary.sent += more.sent;
                     summary.received += more.received;
                 }
-                // The file's habits (a committed baseline may differ; clients only show them).
-                let config = std::fs::read_to_string(habit_ipc::config_path()).ok().and_then(|t| Config::from_toml(&t).ok());
                 if let Some(config) = config {
                     habits::publish(&http as &dyn Api, &mut self.archive, &key, &config)?;
                 }

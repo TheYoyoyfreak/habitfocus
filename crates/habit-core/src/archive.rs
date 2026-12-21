@@ -42,10 +42,21 @@ pub enum AfkReason {
     Asleep,
 }
 
+/// Progress logged on a `manual` or `counter` habit (`hf done`): `amount`
+/// added at `at`, negative when a mistake was taken back. Only the change goes
+/// in, so other devices can add it to their own count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Count {
+    pub habit: String,
+    pub at: u64,
+    pub amount: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
     Event(Event),
     Session(HistoryEntry),
     Visit(Visit),
     Afk(Afk),
+    Count(Count),
 }
